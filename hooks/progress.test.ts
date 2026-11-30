@@ -385,3 +385,28 @@ test('the steps pane logs what is running', async ($, on) => {
     await ui.unmount()
   }
 })
+
+test('an answered turn plays the done sound; a stopped one stays quiet', async ($, on) => {
+  const time = mock.clock(on, { now: 7_000_000 })
+  engine(on)
+  const played: string[] = []
+  on('session.machine', () => ({ value: { sysname: 'Windows_NT', release: '10', machine: 'x86_64', packageManagers: [], runtimes: [] } }))
+  on('process.run', (_, e) => {
+    played.push(JSON.stringify(e))
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await ask($, 'Corrigir o bug')
+  await begin($, 't1', 'Corrigir o bug')
+  await end($, 't1')
+  await time.settle()
+  expect(played.length).toBe(1)
+  expect(played[0]).toContain('SoundPlayer')
+  expect(played[0]).toContain('sucesso.wav')
+
+  await ask($, 'Outra coisa')
+  await begin($, 't2', 'Outra coisa')
+  await end($, 't2', 'aborted')
+  await time.settle()
+  expect(played.length).toBe(1)
+})

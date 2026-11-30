@@ -30,6 +30,8 @@ const JOB_FORGET_MS = 2 * 60 * 60_000
 /** Quantas linhas o registro de atividade guarda e quantas o painel mostra. */
 const LOG_KEEP = 60
 const LOG_SHOW = 20
+/** O som de quando o turno termina com uma resposta, relativo à pasta do plugin. */
+const DONE_SOUND = 'sounds/sucesso.wav'
 /** Sem plano nem percentual, a barra de um trabalho em segundo plano para aqui até ele acabar. */
 const JOB_CAP = 0.95
 /** Enquanto a tarefa roda, a barra nunca passa disto: o 100% é só do fim de verdade. */
@@ -638,6 +640,29 @@ const finish = async ($: EngineInterface, outcome: Outcome, counts: boolean): Pr
   clearLater($, DONE_LINGER_MS)
 }
 
+/**
+ * Toca o som de conclusão (sounds/sucesso.wav, gerado por scripts/gerar_sucesso.py). No Windows
+ * o engine não tem tocador de áudio no terminal, então quem toca é o SoundPlayer do PowerShell;
+ * nos outros sistemas, `$.audio.play`. Ficar sem som nunca é erro.
+ */
+const playDone = async ($: EngineInterface): Promise<void> => {
+  try {
+    const machine = await $.session.machine()
+
+    if (/windows/i.test(machine.sysname)) {
+      const file = `${$.plugin.root}/${DONE_SOUND}`.replace(/\//g, '\\').replace(/'/g, "''")
+      await $.process.run(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', `(New-Object System.Media.SoundPlayer '${file}').PlaySync()`],
+        { timeoutMs: 15_000 },
+      )
+    } else {
+      await $.audio.play({ asset: DONE_SOUND })
+    }
+  } catch {
+    // Sem tocador ou sem permissão: a faixa já diz que acabou.
+  }
+}
+
 export const register: Register = on => {
   live.isRunning = false
   live.callSeq = 0
@@ -901,6 +926,12 @@ export const register: Register = on => {
 
       if (task !== null && task.finishedAt === null) {
         await finish($, outcomeOf(task, e.reason), e.reason === 'answer')
+      }
+
+      // O Claude respondeu e parou: toca o som de conclusão sem segurar o fim do turno.
+      // Interrompido pela pessoa ou com erro, fica em silêncio.
+      if (e.reason === 'answer') {
+        void playDone($)
       }
     }
 
