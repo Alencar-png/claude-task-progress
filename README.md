@@ -11,8 +11,13 @@ Refatorando os testes · 45% · 3/7 etapas   ████████░░░�
 4min 12s decorridos · faltam ~6 min (ritmo atual)
 ```
 
-A band appears above the prompt for each request and updates every second. When the task ends it
-shows `Concluída em …` for 45 seconds.
+A band appears above the prompt for each request and updates every second. The band belongs to
+the turn: when Claude's turn ends (or Claude reports 100%) it closes and leaves after 45 seconds,
+saying how it ended: `Concluída em …`, `Turno encerrado após … · parou em 40%` (the turn ended with
+work left), `Interrompida após …` or `Falhou após …`. It never keeps saying something is running
+once Claude has stopped. An open band with no sign of life for 10 minutes, or whose estimate ran
+out well past its time, reads `Desatualizada: …` instead of a countdown. The next request, or the
+next `report_progress` in a turn of its own, starts a fresh band with nothing carried over.
 
 ## Steps and background work
 
@@ -20,12 +25,14 @@ When the task has a plan or something runs in the background, the band shows a *
 button. It opens a pane with:
 
 - each step of the plan, marked done (`✓`), in progress (`›`) or pending (`·`);
+- **Atividade recente**: a log of the last tool calls of Claude and its subagents, one line each
+  (`✓ Bash — Rodar os testes (12s)`, `› [QA] Read — app.ts (rodando há 3s)`, `✗` for an error);
 - each subagent and each background command, with its own progress bar and time estimate.
 
 A job's bar follows its own plan or `report_progress` calls when it has them; otherwise it is the
 time elapsed over the average of earlier jobs of the same kind, held at 95% until the job ends.
-While background work is still running at the end of a turn, the band shows `Em pausa` instead of
-100%.
+Background work still running when a turn ends is counted beside the closed band
+(`· 1 em segundo plano`) and keeps its own bar in the pane.
 
 ```
 Agente: Revisar o código                 ██████████░░░░░░  62%
@@ -100,8 +107,13 @@ The hooks module is `hooks/register.tsx`; the state it keeps is declared in `typ
 ## Português
 
 A cada pedido, uma faixa aparece acima da caixa de mensagem com uma barra de progresso e uma linha
-como `4min 12s decorridos · faltam ~6 min (ritmo atual)`, atualizada a cada segundo. Ao terminar,
-mostra `Concluída em …` por 45 segundos.
+como `4min 12s decorridos · faltam ~6 min (ritmo atual)`, atualizada a cada segundo. A faixa é do
+turno: quando o turno do Claude acaba (ou ele informa 100%), ela fecha e some em 45 segundos,
+dizendo como terminou (`Concluída em …`, `Turno encerrado após … · parou em 40%`, `Interrompida
+após …`, `Falhou após …`); nunca continua dizendo que algo roda depois que o Claude parou. Uma
+faixa aberta sem sinal há 10 minutos, ou com a estimativa vencida com folga, aparece como
+`Desatualizada: …`. O pedido seguinte, ou um `report_progress` num turno novo, começa uma faixa
+nova, sem herdar rótulo nem percentual.
 
 ### Instalação
 
@@ -118,8 +130,9 @@ marketplace** com `Alencar-png/claude-task-progress` e depois **Add plugin**.
 ### Etapas e segundo plano
 
 Quando a tarefa tem um plano ou algo roda em segundo plano, a faixa mostra o botão **Ver etapas**.
-Ele abre um painel com cada etapa do plano e, para cada subagente
-e cada comando em segundo plano, uma barra de progresso própria com a estimativa de tempo.
+Ele abre um painel com cada etapa do plano, a **Atividade recente** (cada ferramenta que o Claude
+e os subagentes chamaram, com duração, `›` enquanto roda e `✗` quando falhou) e, para cada
+subagente e cada comando em segundo plano, uma barra de progresso própria com a estimativa de tempo.
 
 ### De onde vem a estimativa
 

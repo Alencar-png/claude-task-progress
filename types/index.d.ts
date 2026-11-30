@@ -13,6 +13,12 @@ export type Plan = {
   percent: number | null
 }
 
+/**
+ * Como a tarefa terminou: `done` concluída (100% ou nada pendente), `ended` o turno acabou
+ * com trabalho pendente, `stopped` a pessoa interrompeu, `failed` erro ou recusa da API.
+ */
+export type Outcome = 'done' | 'ended' | 'stopped' | 'failed'
+
 /** A tarefa em andamento (ou a última concluída), como a faixa a desenha. */
 export type Task = Plan & {
   /** Começo do pedido, cortado para caber na faixa. */
@@ -20,10 +26,12 @@ export type Task = Plan & {
   startedAt: number
   /** null enquanto roda. */
   finishedAt: number | null
-  /** O turno acabou mas ainda há trabalho (etapas pendentes ou menos de 100%): em pausa desde. */
-  pausedAt: number | null
-  /** A pessoa interrompeu o turno: a faixa diz "Interrompida", não "Concluída". */
-  stopped: boolean
+  /** Como terminou; null enquanto roda. */
+  outcome: Outcome | null
+  /** O turno principal a que a tarefa pertence (null até o turno começar). */
+  turnId: string | null
+  /** Último sinal de vida: um aviso do Claude, uma ferramenta, uma mudança de plano. */
+  lastAt: number
   /** Tempo restante informado pelo Claude e quando ele informou. */
   etaMs: number | null
   etaAt: number
@@ -69,10 +77,29 @@ export type History = {
   etaLogRatio: number
 }
 
+/** Uma linha do registro de atividade: uma chamada de ferramenta do Claude ou de um subagente. */
+export type LogEntry = {
+  /** Id da chamada, para fechar a linha quando ela termina. */
+  id: string
+  at: number
+  /** Nome curto da ferramenta ("Bash", "Edit", "playwright · navigate"). */
+  tool: string
+  /** O que ela faz: a descrição, o comando, o arquivo. */
+  text: string
+  /** Título do subagente que chamou; "" no turno principal. */
+  agent: string
+  /** Duração, quando terminou; null enquanto roda. */
+  ms: number | null
+  isError: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'task-progress': {
       task: Shaped<Task | null>
+      /** O turno principal em andamento; null entre turnos. Sobrevive a uma recarga do mod. */
+      turn: Shaped<string | null>
+      log: Shaped<LogEntry[]>
       jobs: Shaped<Job[]>
       tick: number
       history: Shaped<History>

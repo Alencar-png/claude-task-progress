@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { History, Job, Plan, Task } from '../types'
+import type { History, Job, LogEntry, Outcome, Plan, Task } from '../types'
 
 const NO_HISTORY: History = {
   tasks: 0,
@@ -18,11 +18,18 @@ const NO_HISTORY: History = {
 const REPORT_TOOL = 'mcp__task-progress__report_progress'
 const HISTORY_KEY = 'history'
 const PANE = 'task-progress-steps'
-const PANE_TITLE = 'Etapas da tarefa'
-/** Quanto tempo a faixa de "concluída" fica à vista. */
+const PANE_TITLE = 'Etapas e atividade'
+/** Quanto tempo a faixa de uma tarefa encerrada fica à vista antes de sumir. */
 const DONE_LINGER_MS = 45_000
-/** Uma pausa mais longa que isto já não é a mesma tarefa: o próximo pedido começa outra. */
-const PAUSE_FORGET_MS = 30 * 60_000
+/** Sem nenhum sinal (aviso, ferramenta, plano) por mais que isto, a faixa se diz desatualizada. */
+const STALE_MS = 10 * 60_000
+/** Folga mínima depois da estimativa vencida antes de chamá-la de vencida. */
+const OVERDUE_GRACE_MS = 5 * 60_000
+/** Um trabalho em segundo plano sem fim há mais que isto é esquecido na próxima tarefa. */
+const JOB_FORGET_MS = 2 * 60 * 60_000
+/** Quantas linhas o registro de atividade guarda e quantas o painel mostra. */
+const LOG_KEEP = 60
+const LOG_SHOW = 20
 /** Sem plano nem percentual, a barra de um trabalho em segundo plano para aqui até ele acabar. */
 const JOB_CAP = 0.95
 /** Enquanto a tarefa roda, a barra nunca passa disto: o 100% é só do fim de verdade. */
@@ -37,8 +44,16 @@ const MAX_ETA_FACTOR = 3
 /** Quantas tarefas a média da calibração pesa no máximo (as mais novas mandam mais). */
 const ETA_MEMORY = 10
 
+// 'task-5': uma tarefa guardada por uma versão anterior (inclusive uma presa em pausa) é
+// descartada na atualização.
 const taskAtom = atom({ plugin: 'task-progress', key: 'task' } as const, null, {
-  shape: 'task-4',
+  shape: 'task-5',
+})
+const turnAtom = atom({ plugin: 'task-progress', key: 'turn' } as const, null, {
+  shape: 'turn-1',
+})
+const logAtom = atom({ plugin: 'task-progress', key: 'log' } as const, [], {
+  shape: 'log-1',
 })
 const jobsAtom = atom({ plugin: 'task-progress', key: 'jobs' } as const, [], {
   shape: 'jobs-1',
@@ -52,7 +67,7 @@ const historyAtom = atom(
 
 const GUIDE = `Updates the live progress bar and time estimate the person sees above the prompt for the current task.
 
-Call it at the start of any task that takes more than a quick answer, with percent 0, your best eta_minutes for the whole task and a label of a few words in the person's language. Call it again when you pass a milestone or your estimate changes materially (every few minutes on a long task), with the percent done so far and the minutes still left. Estimate YOUR OWN wall-clock time, not a human developer's: you work far faster than a person, and most tasks you do take 2 to 20 minutes; only count long waits you know of (builds, exports, test runs, slow commands). Revise the estimate up or down as soon as it is off. A subagent may call it too: its percent then fills its own bar in the steps pane. Skip it for one-line answers and pure conversation, and do not mention this tool to the person.`
+Call it at the start of any task that takes more than a quick answer, with percent 0, your best eta_minutes for the whole task and a label of a few words in the person's language. Call it again when you pass a milestone or your estimate changes materially (every few minutes on a long task), with the percent done so far and the minutes still left. Estimate YOUR OWN wall-clock time, not a human developer's: you work far faster than a person, and most tasks you do take 2 to 20 minutes; only count long waits you know of (builds, exports, test runs, slow commands). Revise the estimate up or down as soon as it is off. When the task is finished, call it once more with percent 100 before your final message. The bar belongs to the current turn: it closes by itself when your turn ends, and a later turn starts a fresh bar, so in a new turn call it again with percent 0 and a new label instead of relying on an earlier one. Never leave a label describing something that already happened (for example "waiting for QA" after QA is done): report again as soon as the work moves on. A subagent may call it too: its percent then fills its own bar in the steps pane. Skip it for one-line answers and pure conversation, and do not mention this tool to the person.`
 
 const NO_PLAN: Plan = { steps: [], names: [], done: 0, total: 0, hasActive: false, percent: null }
 
@@ -385,6 +400,112 @@ export const hasWorkLeft = (task: Task): boolean =>
   (task.percent !== null && task.percent < 100) || (task.total > 0 && task.done < task.total)
 
 /**
+ * Como fica a tarefa quando o turno principal acaba. O fim do turno sempre encerra a faixa:
+ * nada continua "em andamento" sem o Claude estar trabalhando. Com trabalho pendente, ela diz
+ * que o turno acabou ali, sem fingir 100%.
+ */
+export const outcomeOf = (task: Task, reason: string): Outcome =>
+  reason === 'aborted'
+    ? 'stopped'
+    : reason === 'answer'
+      ? hasWorkLeft(task)
+        ? 'ended'
+        : 'done'
+      : 'failed'
+
+/**
+ * Por que uma tarefa ainda aberta já não merece confiança: muito tempo sem sinal nenhum, ou
+ * a estimativa do Claude vencida com folga. null quando está em dia. Uma ferramenta rodando
+ * (um build longo) é sinal de vida.
+ */
+export const staleness = (
+  task: Task,
+  now: number,
+  history: History,
+  isToolRunning: boolean,
+): string | null => {
+  if (isToolRunning) {
+    return null
+  }
+
+  const quiet = now - task.lastAt
+
+  if (quiet >= STALE_MS) {
+    return `sem sinal há ${about(quiet)}`
+  }
+
+  if (task.etaMs !== null) {
+    const told = task.etaMs * etaFactor(history)
+    const late = now - (task.etaAt + told)
+
+    if (late > Math.max(OVERDUE_GRACE_MS, told * 0.5)) {
+      return `estimativa vencida há ${about(late)}`
+    }
+  }
+
+  return null
+}
+
+/** "mcp__playwright__browser_click" -> "playwright · browser_click"; os nativos ficam como estão. */
+export const toolName = (tool: string): string => {
+  const parts = tool.split('__')
+
+  return parts.length >= 3 && parts[0] === 'mcp' ? `${parts[1]} · ${parts.slice(2).join('__')}` : tool
+}
+
+const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path
+
+/** O que uma chamada de ferramenta faz, numa linha curta para o registro de atividade. */
+export const describeCall = (input: Readonly<Record<string, unknown>>): string => {
+  const said = (key: string): string => (typeof input[key] === 'string' ? String(input[key]).trim() : '')
+  const text =
+    said('description') ||
+    said('command') ||
+    (said('file_path') && baseName(said('file_path'))) ||
+    (said('notebook_path') && baseName(said('notebook_path'))) ||
+    said('pattern') ||
+    said('url') ||
+    said('query') ||
+    said('prompt') ||
+    said('skill') ||
+    said('label') ||
+    said('title') ||
+    said('recap')
+
+  return titleOf(text.replace(/\s+/g, ' '), 72)
+}
+
+/** Uma linha do registro: "✓ [Agente] Bash — npm test (12s)" ou "› Edit — app.ts (rodando há 3s)". */
+export const logLine = (entry: LogEntry, now: number): string => {
+  const mark = entry.ms === null ? '›' : entry.isError ? '✗' : '✓'
+  const who = entry.agent === '' ? '' : `[${entry.agent}] `
+  const what = entry.text === '' ? '' : ` — ${entry.text}`
+  const time = entry.ms === null ? `rodando há ${clock(now - entry.at)}` : clock(entry.ms)
+
+  return `${mark} ${who}${entry.tool}${what} (${time})`
+}
+
+/** Ferramentas que só alimentam a faixa e não contam como atividade no registro. */
+const isBookkeeping = (tool: string): boolean =>
+  tool === REPORT_TOOL || tool.endsWith('update_plan') || tool.endsWith('report_progress')
+
+export const newTask = (title: string, now: number, turnId: string | null): Task => ({
+  ...NO_PLAN,
+  title: titleOf(title) || 'Tarefa',
+  startedAt: now,
+  finishedAt: null,
+  outcome: null,
+  turnId,
+  lastAt: now,
+  etaMs: null,
+  etaAt: now,
+  label: '',
+  tools: 0,
+  stepAt: now,
+  claimedMs: null,
+})
+
+/**
  * Os comandos em segundo plano que um aviso de tarefa dá por encerrados:
  * cada `<task-id>` com o `<status>` que vem depois dele.
  */
@@ -450,10 +571,78 @@ const endJob = async (
   }
 }
 
+/** Estado de execução do módulo (uma recarga zera; `session.start` o reconstrói a partir de `$.state`). */
+const live: {
+  isRunning: boolean
+  ticker: { cancel: () => void } | undefined
+  clearing: { cancel: () => void } | undefined
+  callSeq: number
+} = { isRunning: false, ticker: undefined, clearing: undefined, callSeq: 0 }
+
+const startTicker = ($: EngineInterface): void => {
+  live.ticker?.cancel()
+  live.ticker = $.clock.every(1000, () => {
+    void update($, tickAtom, tick => tick + 1)
+  })
+}
+
+const stopTicker = (): void => {
+  live.ticker?.cancel()
+  live.ticker = undefined
+}
+
+/** Tira a faixa de uma tarefa encerrada depois de `delay`. */
+const clearLater = ($: EngineInterface, delay: number): void => {
+  live.clearing?.cancel()
+  live.clearing = $.clock.after(Math.max(0, delay), () => {
+    void update($, taskAtom, current =>
+      current !== null && current.finishedAt !== null ? null : current,
+    )
+  })
+}
+
+/**
+ * Encerra a tarefa aberta com o desfecho dado e agenda a saída da faixa. Só uma resposta
+ * completa entra nas médias; interrupções e erros as distorceriam.
+ */
+const finish = async ($: EngineInterface, outcome: Outcome, counts: boolean): Promise<void> => {
+  const now = await $.clock.now()
+  const task = await read($, taskAtom)
+
+  if (task === null || task.finishedAt !== null) {
+    return
+  }
+
+  await update($, taskAtom, () => ({ ...task, finishedAt: now, outcome }))
+
+  if (counts && now - task.startedAt > 5000) {
+    const old = await read($, historyAtom)
+    const took = now - task.startedAt
+    const tasks = old.tasks + 1
+    const steps = old.steps + task.done
+    const history: History = {
+      ...old,
+      tasks,
+      avgTaskMs: (old.avgTaskMs * old.tasks + took) / tasks,
+      steps,
+      avgStepMs:
+        task.done > 0 && steps > 0
+          ? (old.avgStepMs * old.steps + took) / steps
+          : old.avgStepMs,
+      ...(task.claimedMs !== null && task.claimedMs > 0 ? calibrate(old, took, task.claimedMs) : null),
+    }
+    await update($, historyAtom, () => history)
+    await $.store.set(HISTORY_KEY, history)
+  }
+
+  clearLater($, DONE_LINGER_MS)
+}
+
 export const register: Register = on => {
-  let isRunning = false
-  let ticker: { cancel: () => void } | undefined
-  let clearing: { cancel: () => void } | undefined
+  live.isRunning = false
+  live.callSeq = 0
+  live.ticker = undefined
+  live.clearing = undefined
 
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -464,11 +653,11 @@ export const register: Register = on => {
         properties: {
           percent: {
             type: 'number',
-            description: 'How much of the task is done, 0 to 100.',
+            description: 'How much of the task is done, 0 to 100. Send 100 when the task is finished.',
           },
           eta_minutes: {
             type: 'number',
-            description: 'Minutes still left until the task is finished.',
+            description: 'Minutes still left until the task is finished (0 when it is).',
           },
           label: {
             type: 'string',
@@ -487,6 +676,21 @@ export const register: Register = on => {
       await update($, historyAtom, () => ({ ...NO_HISTORY, ...stored }))
     }
 
+    // Uma recarga do mod perde os relógios: retoma o do turno em andamento, encerra uma tarefa
+    // que ficou aberta sem turno nenhum e tira a faixa de uma encerrada há tempo.
+    const now = await $.clock.now()
+    const turn = await read($, turnAtom)
+    const task = await read($, taskAtom)
+
+    if (turn !== null) {
+      live.isRunning = true
+      startTicker($)
+    } else if (task !== null && task.finishedAt === null) {
+      await finish($, 'ended', false)
+    } else if (task !== null && task.finishedAt !== null) {
+      clearLater($, task.finishedAt + DONE_LINGER_MS - now)
+    }
+
     return next(e)
   })
 
@@ -499,30 +703,18 @@ export const register: Register = on => {
       for (const ended of endedTasks(e.text)) await endJob($, ended.id, ended.status)
     }
 
-    const isTask = e.command === undefined && e.text.trim() !== '' && !isNotice
-    const current = await read($, taskAtom)
-    // Uma pergunta durante a pausa ("terminou?") continua a mesma tarefa.
-    const isPaused = current !== null && current.pausedAt !== null && now - current.pausedAt < PAUSE_FORGET_MS
+    const isTask = e.command === undefined && e.text.trim() !== '' && !isNotice && e.isMeta !== true
 
-    // Um recado enviado no meio do trabalho não recomeça a contagem.
-    if (isTask && !isRunning && !isPaused) {
-      const task: Task = {
-        ...NO_PLAN,
-        title: titleOf(e.text),
-        startedAt: now,
-        finishedAt: null,
-        pausedAt: null,
-        stopped: false,
-        etaMs: null,
-        etaAt: now,
-        label: '',
-        tools: 0,
-        stepAt: now,
-        claimedMs: null,
-      }
-      await update($, taskAtom, () => task)
-      // Os trabalhos da tarefa anterior que ainda rodam continuam à vista; os encerrados saem.
-      await update($, jobsAtom, list => list.filter(job => job.endedAt === null))
+    // Cada pedido começa uma faixa nova; um recado enviado no meio do trabalho não recomeça a contagem.
+    if (isTask && !live.isRunning) {
+      live.clearing?.cancel()
+      await update($, taskAtom, () => newTask(e.text, now, null))
+      await update($, logAtom, () => [])
+      // Os trabalhos da tarefa anterior que ainda rodam continuam à vista; os encerrados e os
+      // esquecidos há horas saem.
+      await update($, jobsAtom, list =>
+        list.filter(job => job.endedAt === null && now - job.startedAt < JOB_FORGET_MS),
+      )
     }
 
     return next(e)
@@ -530,19 +722,20 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      isRunning = true
-      clearing?.cancel()
-      ticker?.cancel()
-      ticker = $.clock.every(1000, () => {
-        void update($, tickAtom, tick => tick + 1)
-      })
+      live.isRunning = true
+      live.clearing?.cancel()
+      startTicker($)
+      await update($, turnAtom, () => e.turnId)
+      const now = await $.clock.now()
 
-      // A tarefa em pausa continua; um turno sem texto novo também retoma a que acabou de terminar.
-      await update($, taskAtom, task => {
-        if (task === null) return task
-        if (task.pausedAt !== null) return { ...task, pausedAt: null }
-        return task.finishedAt !== null && e.text === '' ? { ...task, finishedAt: null, stopped: false } : task
-      })
+      // A faixa é do turno: este turno fica com a tarefa que o pedido acabou de abrir. Qualquer
+      // outra (a encerrada no turno anterior, uma que ficou aberta) sai, e um turno sem pedido
+      // (aviso, continuação) só mostra faixa quando o Claude informar progresso.
+      await update($, taskAtom, task =>
+        task !== null && task.finishedAt === null && task.turnId === null
+          ? { ...task, turnId: e.turnId, lastAt: now }
+          : null,
+      )
     }
 
     return next(e)
@@ -564,9 +757,9 @@ export const register: Register = on => {
     const input = e as unknown as Readonly<Record<string, unknown>>
     const tool = String(e.tool)
     const agentId = typeof input.agentId === 'string' ? input.agentId : undefined
+    const now = await $.clock.now()
 
     if (agentId === undefined) {
-      const now = await $.clock.now()
       await update($, taskAtom, task => {
         if (task === null || task.finishedAt !== null) {
           return task
@@ -578,7 +771,7 @@ export const register: Register = on => {
           change?.steps !== undefined &&
           (change.done !== task.done || change.steps.indexOf('in_progress') !== task.steps.indexOf('in_progress'))
 
-        return { ...task, ...change, stepAt: isNewStep ? now : task.stepAt, tools: task.tools + 1 }
+        return { ...task, ...change, stepAt: isNewStep ? now : task.stepAt, lastAt: now, tools: task.tools + 1 }
       })
     } else {
       // O plano de um subagente enche a barra dele, não a da tarefa.
@@ -591,17 +784,39 @@ export const register: Register = on => {
       )
     }
 
+    // O registro de atividade: cada chamada entra ao começar e é fechada ao terminar.
+    const logged = !isBookkeeping(tool)
+    live.callSeq += 1
+    const id = `${now}-${live.callSeq}`
+
+    if (logged) {
+      const agent =
+        agentId === undefined
+          ? ''
+          : (await read($, jobsAtom)).find(job => job.id === agentId)?.title ?? 'Subagente'
+      const entry: LogEntry = { id, at: now, tool: toolName(tool), text: describeCall(input), agent, ms: null, isError: false }
+      await update($, logAtom, list => [...list, entry].slice(-LOG_KEEP))
+    }
+
     const ran = await next(e)
+
+    if (logged) {
+      const end = await $.clock.now()
+      const isError = typeof ran.deny === 'string' || ran.isError === true
+      await update($, logAtom, list =>
+        list.map(entry => (entry.id === id ? { ...entry, ms: end - entry.at, isError } : entry)),
+      )
+    }
 
     // Um comando que foi para o segundo plano (pedido ou com ctrl+b) ganha sua barra.
     if (e.tool === 'Bash') {
       const result = (ran as { result?: { backgroundTaskId?: unknown } }).result
-      const id = result?.backgroundTaskId
+      const backgroundId = result?.backgroundTaskId
 
-      if (typeof id === 'string' && id !== '') {
+      if (typeof backgroundId === 'string' && backgroundId !== '') {
         const said = typeof input.description === 'string' ? input.description : ''
-        const job = newJob(id, 'command', said || String(input.command ?? ''), await $.clock.now())
-        await update($, jobsAtom, list => [...list.filter(one => one.id !== id), job].slice(-30))
+        const job = newJob(backgroundId, 'command', said || String(input.command ?? ''), await $.clock.now())
+        await update($, jobsAtom, list => [...list.filter(one => one.id !== backgroundId), job].slice(-30))
       }
     }
 
@@ -612,6 +827,7 @@ export const register: Register = on => {
     const input = e as unknown as Readonly<Record<string, unknown>>
     const percent = Math.min(100, Math.max(0, Number(input.percent)))
     const minutes = Number(input.eta_minutes)
+    const label = typeof input.label === 'string' ? input.label.trim().slice(0, 48) : ''
     const now = await $.clock.now()
     const agentId = typeof input.agentId === 'string' ? input.agentId : undefined
 
@@ -625,28 +841,43 @@ export const register: Register = on => {
       return { result: 'Progress updated.' }
     }
 
-    await update($, taskAtom, task =>
-      task === null
-        ? task
-        : {
-            ...task,
-            percent: Number.isFinite(percent) ? percent : task.percent,
-            etaMs:
-              Number.isFinite(minutes) && minutes >= 0
-                ? minutes * 60_000
-                : task.etaMs,
-            etaAt: now,
-            // A primeira previsão de duração total é a que se compara com a real no fim.
-            claimedMs:
-              task.claimedMs === null && Number.isFinite(minutes) && minutes > 0
-                ? now - task.startedAt + minutes * 60_000
-                : task.claimedMs,
-            label:
-              typeof input.label === 'string' && input.label.trim() !== ''
-                ? input.label.trim().slice(0, 48)
-                : task.label,
-          },
-    )
+    const turn = await read($, turnAtom)
+
+    await update($, taskAtom, current => {
+      // Um aviso num turno que não tem faixa aberta (ou cuja faixa é de outro turno, ou já
+      // encerrada) começa uma faixa nova: nada do rótulo nem do percentual antigo passa adiante.
+      const isOwn =
+        current !== null &&
+        current.finishedAt === null &&
+        (current.turnId === null || turn === null || current.turnId === turn)
+      const task = isOwn ? { ...current, turnId: current.turnId ?? turn } : newTask(label || 'Tarefa', now, turn)
+
+      return {
+        ...task,
+        percent: Number.isFinite(percent) ? percent : task.percent,
+        etaMs:
+          Number.isFinite(minutes) && minutes >= 0
+            ? minutes * 60_000
+            : task.etaMs,
+        etaAt: now,
+        lastAt: now,
+        // A primeira previsão de duração total é a que se compara com a real no fim.
+        claimedMs:
+          task.claimedMs === null && Number.isFinite(minutes) && minutes > 0
+            ? now - task.startedAt + minutes * 60_000
+            : task.claimedMs,
+        label: label !== '' ? label : task.label,
+      }
+    })
+
+    if (live.isRunning) {
+      live.clearing?.cancel()
+    }
+
+    // 100% é o fim da tarefa: a faixa fica verde agora, sem esperar o turno acabar.
+    if (percent >= 100) {
+      await finish($, 'done', true)
+    }
 
     return { result: 'Progress updated.' }
   })
@@ -662,52 +893,27 @@ export const register: Register = on => {
     }
 
     if (fields.agentId === undefined) {
-      isRunning = false
-      const now = await $.clock.now()
+      // O turno principal acabou: a faixa nunca fica "em andamento" depois disso.
+      live.isRunning = false
+      stopTicker()
+      await update($, turnAtom, () => null)
       const task = await read($, taskAtom)
-      const isWaiting = (await read($, jobsAtom)).some(job => job.endedAt === null)
-
-      // O turno acabou, mas o trabalho não (subagentes ou tarefas em segundo plano seguem):
-      // a faixa fica em pausa onde estava, com o relógio andando, em vez de mostrar 100%.
-      if (task !== null && task.finishedAt === null && e.reason === 'answer' && (hasWorkLeft(task) || isWaiting)) {
-        await update($, taskAtom, () => ({ ...task, pausedAt: now }))
-        return next(e)
-      }
-
-      ticker?.cancel()
-      ticker = undefined
 
       if (task !== null && task.finishedAt === null) {
-        await update($, taskAtom, () => ({ ...task, finishedAt: now, pausedAt: null, stopped: e.reason === 'aborted' }))
-
-        // Só respostas completas entram na média; interrupções a distorceriam.
-        if (e.reason === 'answer' && now - task.startedAt > 5000) {
-          const old = await read($, historyAtom)
-          const took = now - task.startedAt
-          const tasks = old.tasks + 1
-          const steps = old.steps + task.done
-          const history: History = {
-            ...old,
-            tasks,
-            avgTaskMs: (old.avgTaskMs * old.tasks + took) / tasks,
-            steps,
-            avgStepMs:
-              task.done > 0 && steps > 0
-                ? (old.avgStepMs * old.steps + took) / steps
-                : old.avgStepMs,
-            ...(task.claimedMs !== null && task.claimedMs > 0 ? calibrate(old, took, task.claimedMs) : null),
-          }
-          await update($, historyAtom, () => history)
-          await $.store.set(HISTORY_KEY, history)
-        }
-
-        clearing?.cancel()
-        clearing = $.clock.after(DONE_LINGER_MS, () => {
-          void update($, taskAtom, current =>
-            current !== null && current.finishedAt !== null ? null : current,
-          )
-        })
+        await finish($, outcomeOf(task, e.reason), e.reason === 'answer')
       }
+    }
+
+    return next(e)
+  })
+
+  // Stop sem turno rodando (ou um turno que não chega a avisar o fim): a faixa não fica aberta.
+  on('session.stop', async ($, e, next) => {
+    if (!e.isTurnRunning) {
+      live.isRunning = false
+      stopTicker()
+      await update($, turnAtom, () => null)
+      await finish($, 'stopped', false)
     }
 
     return next(e)
@@ -721,17 +927,28 @@ export const register: Register = on => {
       return next(e)
     }
 
+    const clockNow = await $.clock.now()
+
+    // Encerrada há mais que o tempo de exibição (o relógio que a tiraria se perdeu): some.
+    if (task.finishedAt !== null && clockNow - task.finishedAt > DONE_LINGER_MS) {
+      return next(e)
+    }
+
     const { Box, Button, Progress, Text } = $.ui.resolve(e)
     const history = await read($, historyAtom)
     const jobs = await read($, jobsAtom)
-    const running = jobs.filter(job => job.endedAt === null).length
+    const log = await read($, logAtom)
+    const running = jobs.filter(job => job.endedAt === null && clockNow - job.startedAt < JOB_FORGET_MS).length
     const isDone = task.finishedAt !== null
-    const isComplete = isDone && !task.stopped
-    const now = task.finishedAt ?? (await $.clock.now())
+    const isComplete = task.outcome === 'done'
+    const now = task.finishedAt ?? clockNow
     const elapsed = now - task.startedAt
-    // Só a tarefa concluída de verdade enche a barra; interrompida ou em pausa fica onde estava.
-    const fraction = isComplete ? 1 : liveFraction(task, now, history)
-    const left = isDone ? null : remainingOf(task, now, history)
+    const isToolRunning = log.some(entry => entry.agent === '' && entry.ms === null)
+    const stale = isDone ? null : staleness(task, now, history, isToolRunning)
+    // Só a tarefa concluída enche a barra; encerrada, interrompida ou desatualizada fica no
+    // último valor firme, sem andar sozinha.
+    const fraction = isComplete ? 1 : isDone || stale !== null ? fractionOf(task) : liveFraction(task, now, history)
+    const left = isDone || stale !== null ? null : remainingOf(task, now, history)
     // Etapas e percentual aparecem uma vez só, à direita da barra; o rótulo é só o que se faz.
     const figures = [
       task.total > 0 ? `${task.done}/${task.total} etapas` : '',
@@ -740,13 +957,19 @@ export const register: Register = on => {
     const what = task.label === '' ? task.title : task.label
     const estimate = left === null ? 'estimando…' : `faltam ${about(left.ms)} (${left.basis})`
     const behind = running > 0 ? ` · ${running} em segundo plano` : ''
-    const tail = isComplete
-      ? `Concluída em ${clock(elapsed)}`
-      : isDone
-        ? `Interrompida após ${clock(elapsed)}`
-        : task.pausedAt !== null
-          ? `Em pausa: aguardando trabalho em segundo plano · ${clock(elapsed)} decorridos · ${estimate}`
-          : `${clock(elapsed)} decorridos · ${estimate}${behind}`
+    const stopAt = fraction === null ? '' : ` · parou em ${Math.round(fraction * 100)}%`
+    const tail =
+      task.outcome === 'done'
+        ? `Concluída em ${clock(elapsed)}${behind}`
+        : task.outcome === 'ended'
+          ? `Turno encerrado após ${clock(elapsed)}${stopAt}${behind}`
+          : task.outcome === 'stopped'
+            ? `Interrompida após ${clock(elapsed)}${behind}`
+            : task.outcome === 'failed'
+              ? `Falhou após ${clock(elapsed)}${behind}`
+              : stale !== null
+                ? `Desatualizada: ${stale} · ${clock(elapsed)} decorridos${behind}`
+                : `${clock(elapsed)} decorridos · ${estimate}${behind}`
 
     return (
       <Box flexDirection="column" gap="sm" paddingY="xs">
@@ -759,7 +982,7 @@ export const register: Register = on => {
         />
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="md">
           <Text dimColor>{tail}</Text>
-          {(task.total > 0 || jobs.length > 0) && (
+          {(task.total > 0 || jobs.length > 0 || log.length > 0) && (
             <Button
               key="steps"
               label="Ver etapas"
@@ -772,18 +995,22 @@ export const register: Register = on => {
     )
   })
 
-  // O painel: as etapas do plano e cada trabalho em segundo plano com sua própria barra.
+  // O painel: as etapas do plano, o registro do que o Claude e os subagentes estão executando
+  // e cada trabalho em segundo plano com sua própria barra.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Progress, Text } = $.ui.resolve(e)
     const task = await read($, taskAtom)
     const jobs = await read($, jobsAtom)
+    const log = await read($, logAtom)
     const history = await read($, historyAtom)
     await read($, tickAtom)
     const now = await $.clock.now()
 
-    if (task === null && jobs.length === 0) {
+    if (task === null && jobs.length === 0 && log.length === 0) {
       return <Text dimColor>Nenhuma tarefa em andamento.</Text>
     }
+
+    const recent = log.slice(-LOG_SHOW)
 
     return (
       <Box flexDirection="column" gap="lg" padding="sm">
@@ -798,6 +1025,15 @@ export const register: Register = on => {
             ))}
           </Box>
         )}
+        <Box flexDirection="column" gap="xs">
+          <Text bold>Atividade recente</Text>
+          {recent.length === 0 && <Text dimColor>Nenhuma ferramenta chamada ainda.</Text>}
+          {recent.map(entry => (
+            <Text key={`log-${entry.id}`} dimColor={entry.ms !== null && !entry.isError} bold={entry.ms === null}>
+              {logLine(entry, now)}
+            </Text>
+          ))}
+        </Box>
         <Box flexDirection="column" gap="md">
           <Text bold>Em segundo plano</Text>
           {jobs.length === 0 && <Text dimColor>Nada rodando em segundo plano.</Text>}
